@@ -1,0 +1,402 @@
+import cv2
+import numpy as np
+import skfuzzy as fuzz
+from skfuzzy import control as ctrl
+import os
+import time
+import csv
+from datetime import datetime
+import lgpio
+import BlynkLib
+import threading
+from LCD import LCD
+
+# ================= SETUP =================
+
+# Token autentikasi Blynk
+BLYNK_AUTH_TOKEN = '3VDKceBaNEU08Q-nsLbsI5YDkcFtXZOo'
+blynk = BlynkLib.Blynk(BLYNK_AUTH_TOKEN)
+
+# GPIO setup
+h = lgpio.gpiochip_open(0)
+
+# Definisi pin
+SERVO1_PIN = 18
+SERVO2_PIN = 19
+SERVO3_PIN = 26
+TRIG = 5
+ECHO = 6
+BUZZER = 17
+RPWM = 12
+LPWM = 13
+REN = 22
+LEN = 27
+
+for pin in [SERVO1_PIN, SERVO2_PIN, SERVO3_PIN, TRIG, BUZZER, RPWM, LPWM, REN, LEN]:
+    try:
+        lgpio.gpio_free(h, pin)
+    except:
+        pass
+    lgpio.gpio_claim_output(h, pin)
+lgpio.gpio_write(h, BUZZER, 0)
+try:
+    lgpio.gpio_claim_input(h, ECHO)
+except:
+    pass
+
+try:
+    lcd = LCD(pi_rev=2, i2c_addr=0x27, backlight=True)
+except Exception as e:
+    print(f"LCD error: {e}")
+    lcd = None
+
+# Tampilkan pesan awal di LCD
+def lcd_show_startup():
+    if lcd:
+        lcd.clear()
+        lcd.message("Penyortir Kemiri", 1)
+        lcd.message("Kelompok 11", 2)
+        time.sleep(2)
+        lcd.clear()  # Bersihkan setelah 2 detik
+
+# ================== VARIABEL GLOBAL ==================
+count_kernel = 0
+count_half_shelled = 0
+count_shell = 0
+motor_on = False
+motor_speed_percent = 19.5
+alarm_enabled = False
+
+# === Folder penyimpanan hasil ===
+base_dir = "/home/alphi/fuzz"
+session_time = datetime.now().strftime("%Y%m%d_%H%M%S")
+session_dir = os.path.join(base_dir, f"sesi_{session_time}")
+os.makedirs(session_dir, exist_ok=True)
+csv_path = os.path.join(session_dir, "hasil_deteksi.csv")
+
+with open(csv_path, mode='w', newline='') as f:
+    writer = csv.writer(f)
+    writer.writerow(["Waktu", "Label", "R Min", "V Min", "Gray Min", "Gray Std", "File_Gambar", "Sinyal_Servo"])
+
+label_mapping = {
+    "kernel": 0,
+    "half_shelled": 1,
+    "shell": 2
+}
+
+# ============= FUZZY LOGIC SETUP =============
+r_range = {'min': 0, 'low_max': 4.0, 'high_min': 10.0, 'max': 32}
+v_range = {'min': 0, 'low_max': 4.0, 'high_min': 10.0, 'max': 32}
+g_range = {'min': 0, 'low_max': 1.0, 'high_min': 6.0, 'max': 27}
+std_range = {'min': 16.61, 'low_max': 20.1137, 'high_min': 22.9574, 'max': 29.18}
+
+r_min = ctrl.Antecedent(np.linspace(-5, 37, 100), 'r_min')
+v_min = ctrl.Antecedent(np.linspace(-5, 37, 100), 'v_min')
+gray_min = ctrl.Antecedent(np.linspace(-5, 32, 100), 'gray_min')
+gray_std = ctrl.Antecedent(np.linspace(11.61, 34.18, 100), 'gray_std')
+kelas = ctrl.Consequent(np.arange(0, 101, 1), 'kelas')
+
+def create_membership_labeled(var, range_vals, feature_name=None):
+    min_v, low_max, high_min, max_v = range_vals.values()
+    if feature_name == 'Gray Std Dev':
+        var['kernel'] = fuzz.trimf(var.universe, [min_v, min_v, low_max])
+        var['half']   = fuzz.trimf(var.universe, [low_max, (low_max+high_min)/2, high_min])
+        var['shell']  = fuzz.trimf(var.universe, [high_min, max_v, max_v])
+    else:
+        var['shell']  = fuzz.trimf(var.universe, [min_v, min_v, low_max])
+        var['half']   = fuzz.trimf(var.universe, [low_max, (low_max+high_min)/2, high_min])
+        var['kernel'] = fuzz.trimf(var.universe, [high_min, max_v, max_v])
+
+create_membership_labeled(r_min, r_range)
+create_membership_labeled(v_min, v_range)
+create_membership_labeled(gray_min, g_range)
+create_membership_labeled(gray_std, std_range, feature_name='Gray Std Dev')
+
+kelas['kernel'] = fuzz.trimf(kelas.universe, [0, 0, 25])
+kelas['half_shelled'] = fuzz.trimf(kelas.universe, [26, 50, 75])
+kelas['shell'] = fuzz.trimf(kelas.universe, [76, 100, 100])
+
+rules = [
+    ctrl.Rule(r_min['shell'] & v_min['shell'] & gray_min['shell'] & gray_std['shell'], kelas['shell']),
+    ctrl.Rule(r_min['kernel'] & v_min['kernel'] & gray_min['kernel'] & gray_std['kernel'], kelas['kernel']),
+    ctrl.Rule(r_min['half'] & v_min['half'] & gray_min['half'] & gray_std['half'], kelas['half_shelled']),
+    ctrl.Rule(gray_std['shell'], kelas['shell']),
+    ctrl.Rule(gray_std['half'], kelas['half_shelled']),
+    ctrl.Rule(gray_std['kernel'], kelas['kernel']),
+]
+
+kelas_ctrl = ctrl.ControlSystem(rules)
+sim = ctrl.ControlSystemSimulation(kelas_ctrl)
+
+# ============= FUNGSI SERVO DAN LCD =============
+# Fungsi update LCD
+def update_lcd():
+    if lcd:
+        lcd.clear()
+        lcd.message(f"Ker:{count_kernel} HS:{count_half_shelled}", 1)
+        lcd.message(f"Shl:{count_shell}", 2)
+
+lcd_show_startup()
+update_lcd()
+
+# Kontrol motor
+def set_motor(on):
+    global motor_on
+    motor_on = on
+    if on:
+        lgpio.gpio_write(h, REN, 1)
+        lgpio.gpio_write(h, LEN, 1)
+        lgpio.tx_pwm(h, RPWM, 800, motor_speed_percent)
+        lgpio.tx_pwm(h, LPWM, 800, 0)
+        print(f"Motor ON - speed: {motor_speed_percent}%")
+    else:
+        lgpio.gpio_write(h, REN, 0)
+        lgpio.gpio_write(h, LEN, 0)
+        lgpio.tx_pwm(h, RPWM, 800, 0)
+        lgpio.tx_pwm(h, LPWM, 800, 0)
+        print("Motor OFF")
+        
+# Fungsi kontrol servo MG996R
+def servo_write_angle(pin, angle):
+    duty_cycle = 2.5 + (angle / 180.0) * (12.5 - 2.5)  # Duty dalam persen
+    lgpio.tx_pwm(h, pin, 50, duty_cycle)
+
+def servo_release(pin):
+    lgpio.tx_pwm(h, pin, 0, 0)
+    
+# Set posisi awal servo
+servo_write_angle(SERVO2_PIN, -12)
+time.sleep(0.3)
+servo_release(SERVO2_PIN)
+
+servo_write_angle(SERVO3_PIN, 90)
+time.sleep(0.3)
+servo_release(SERVO3_PIN)
+
+# Servo 1 loop otomatis
+def servo_loop_thread():
+    while True:
+        for angle in range(0, 95, 5):
+            servo_write_angle(SERVO1_PIN, angle)
+            time.sleep(0.05)
+        for angle in range(95, -1, -5):
+            servo_write_angle(SERVO1_PIN, angle)
+            time.sleep(0.05)
+        servo_release(SERVO1_PIN)
+        
+def servo_action(label):
+    if label == 'kernel':
+        servo_write_angle(SERVO2_PIN, 90)
+        time.sleep(0.3)
+        for angle in range(90, -12, -2):
+            servo_write_angle(SERVO2_PIN, angle)
+            time.sleep(0.03)
+        servo_release(SERVO2_PIN)
+
+    elif label == 'half_shelled':
+        servo_write_angle(SERVO3_PIN, 0)
+        time.sleep(0.3)
+        for angle in range(0, 91, 2):
+            servo_write_angle(SERVO3_PIN, angle)
+            time.sleep(0.03)
+        servo_release(SERVO3_PIN)
+        
+# Sensor ultrasonik
+def get_distance():
+    lgpio.gpio_write(h, TRIG, 0)
+    time.sleep(0.0002)
+    lgpio.gpio_write(h, TRIG, 1)
+    time.sleep(0.00001)
+    lgpio.gpio_write(h, TRIG, 0)
+
+    timeout = time.time() + 0.04
+    while lgpio.gpio_read(h, ECHO) == 0:
+        pulse_start = time.time()
+        if pulse_start > timeout:
+            return None
+
+    while lgpio.gpio_read(h, ECHO) == 1:
+        pulse_end = time.time()
+        if pulse_end > timeout:
+            return None
+
+    pulse_duration = pulse_end - pulse_start
+    return pulse_duration * 34300 / 2
+
+def ultrasonic_monitor():
+    count = 0
+    buzzer_on = False
+    while True:
+        distance = get_distance()
+        if distance is None:
+            print("Sensor gagal membaca jarak.")
+            time.sleep(1)
+            continue
+
+        print(f"Jarak: {distance:.2f} cm")
+
+        if distance > 18:
+            count += 1
+        else:
+            count = 0
+            if buzzer_on:
+                lgpio.gpio_write(h, BUZZER, 0)
+                blynk.virtual_write(4, 0)
+                buzzer_on = False
+
+        if alarm_enabled and count >= 20 and not buzzer_on:
+            lgpio.gpio_write(h, BUZZER, 1)
+            blynk.virtual_write(4, 1)
+            buzzer_on = True
+
+        if not alarm_enabled and buzzer_on:
+            lgpio.gpio_write(h, BUZZER, 0)
+            blynk.virtual_write(4, 0)
+            buzzer_on = False
+
+        time.sleep(0.2)
+
+def send_initial_gauge_values():
+    blynk.virtual_write(0, count_half_shelled)
+    blynk.virtual_write(1, count_kernel)
+    blynk.virtual_write(2, count_shell)
+send_initial_gauge_values()
+update_lcd()
+
+@blynk.on("V3")
+def blynk_v3_write_handler(value):
+    print(f"[BLYNK] Motor Toggle: {value}")
+    set_motor(value[0] == '1')
+
+@blynk.on("V5")
+def blynk_v5_write_handler(value):
+    global alarm_enabled
+    alarm_enabled = (value[0] == '1')
+    if not alarm_enabled:
+        lgpio.gpio_write(h, BUZZER, 0)
+        blynk.virtual_write(4, 0)
+
+@blynk.on("connect")
+def blynk_connect_handler():
+    send_initial_gauge_values()
+    blynk.sync_virtual(3)  # <-- ini agar status tombol motor disinkronkan saat device connect
+    blynk.sync_virtual(5)
+    print("Blynk connected.")
+
+
+threading.Thread(target=servo_loop_thread, daemon=True).start()
+threading.Thread(target=ultrasonic_monitor, daemon=True).start()
+# ============= DETEKSI UTAMA =============
+
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    print("[ERROR] Kamera tidak terbuka")
+    exit()
+
+last_label = None
+label_start_time = None
+label_count = 0
+required_count = 3
+detection_hold_time = 1.0
+
+print(f"[INFO] Menyimpan hasil ke: {session_dir}")
+
+try:
+    while True:
+        blynk.run()
+        ret, frame = cap.read()
+        if not ret:
+            print("[ERROR] Frame kamera tidak terbaca.")
+            break
+
+        img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img_hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        img_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+        r_val = np.min(img_rgb[:, :, 0])
+        v_val = np.min(img_hsv[:, :, 2])
+        gray_min_val = np.min(img_gray)
+        gray_std_val = round(np.std(img_gray), 2)
+
+        klasifikasi = "Unknown"
+        servo_signal = -1
+        valid = False
+
+        try:
+            sim.input['r_min'] = r_val
+            sim.input['v_min'] = v_val
+            sim.input['gray_min'] = gray_min_val
+            sim.input['gray_std'] = gray_std_val
+            sim.compute()
+
+            output = sim.output['kelas']
+            if output <= 25:
+                klasifikasi = 'kernel'
+            elif output <= 75:
+                klasifikasi = 'half_shelled'
+            else:
+                klasifikasi = 'shell'
+
+            now = time.time()
+            if klasifikasi == last_label:
+                label_count += 1
+                duration = now - label_start_time
+            else:
+                last_label = klasifikasi
+                label_count = 1
+                label_start_time = now
+                duration = 0
+
+            valid = (label_count >= required_count) or (duration >= detection_hold_time)
+            servo_signal = label_mapping.get(klasifikasi.lower(), -1)
+
+            if valid and servo_signal != -1:
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                filename = f"{klasifikasi}_{timestamp}.jpg"
+                filepath = os.path.join(session_dir, filename)
+                cv2.imwrite(filepath, frame)
+
+                with open(csv_path, mode='a', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow([datetime.now().strftime("%Y-%m-%d %H:%M:%S"), klasifikasi,
+                                     r_val, v_val, gray_min_val, gray_std_val, filename, servo_signal])
+
+                # Kontrol gauge & servo
+                if klasifikasi == 'kernel':
+                    count_kernel += 1
+                    blynk.virtual_write(1, count_kernel)
+                elif klasifikasi == 'half_shelled':
+                    count_half_shelled += 1
+                    blynk.virtual_write(0, count_half_shelled)
+                elif klasifikasi == 'shell':
+                    count_shell += 1
+                    blynk.virtual_write(2, count_shell)
+
+                update_lcd()
+                threading.Thread(target=servo_action, args=(klasifikasi,), daemon=True).start()
+                print(f"[OK] Deteksi: {klasifikasi} - servo jalan")
+                label_count = 0
+                label_start_time = now
+
+            else:
+                print(f"[INFO] Stabil: {klasifikasi} ({label_count}x, {duration:.2f}s)")
+
+        except Exception as e:
+            print("[Fuzzy ERROR]", e)
+
+        # Tampilkan
+        cv2.putText(frame, f"Klasifikasi: {klasifikasi}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+        cv2.imshow("Fuzzy Kamera", cv2.resize(frame, (640, 480)))
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+
+except KeyboardInterrupt:
+    print("Dihentikan pengguna")
+
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
+    lgpio.gpio_write(h, BUZZER, 0)
+    lgpio.gpiochip_close(h)
+    print("Program selesai dan GPIO dibersihkan.")
+
